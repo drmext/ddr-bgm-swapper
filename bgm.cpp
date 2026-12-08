@@ -132,6 +132,7 @@ struct Bank {
     int decided;
     int use_cache;
     int in_memory; /* tag 2 cues: file bytes are ADPCM, so do not splice PCM */
+    int arc_ready; /* cache arc already written; do not rebuild while the game holds it */
     HANDLE self_read;
 };
 
@@ -1968,6 +1969,7 @@ static int load_pcm(int bank)
     FILE *f = NULL;
     struct Bank *b;
     DWORD attr;
+    HANDLE xwb = INVALID_HANDLE_VALUE;
     uint32_t magic = 0, ver = 0, n = 0, i;
     int base;
     int legacy = 0;
@@ -2006,6 +2008,9 @@ static int load_pcm(int bank)
         log_msg("pcm header rejected");
         goto fail;
     }
+    xwb = CreateFileW(b->cache_path, GENERIC_READ,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                      NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     for (i = 0; i < n; i++) {
         struct Cue *c = &g_cues[g_cue_count];
         uint32_t count = 0;
@@ -2023,19 +2028,25 @@ static int load_pcm(int bank)
         c->count = (int)count;
         c->loop = g_loop ? 1 : 0;
         g_cue_count++;
-        for (k = 0; k < count; k++) {
-            struct Track *tr = &c->tracks[k];
-            if (!read_u32(f, &tr->bytes) || !read_u32(f, &tr->frames))
-                goto fail;
-            if (tr->bytes < 4 || tr->bytes > MAX_PCM || (tr->bytes & 3) || tr->frames != tr->bytes / 4 ||
-                tr->bytes > c->reserve)
-                goto fail;
-            if (fread(tr->leaf, 1, sizeof(tr->leaf), f) != sizeof(tr->leaf))
-                goto fail;
-            tr->leaf[LEAF_N - 1] = 0;
-            tr->pcm = (unsigned char *)malloc(tr->bytes);
-            if (!tr->pcm || fread(tr->pcm, 1, tr->bytes, f) != tr->bytes)
-                goto fail;
+        {
+            struct XwbEntry ent;
+            int adpcm_cue = xwb != INVALID_HANDLE_VALUE &&
+                read_at(xwb, c->entry_off, &ent, sizeof(ent)) && (ent.format & 3) == 2;
+            for (k = 0; k < count; k++) {
+                struct Track *tr = &c->tracks[k];
+                if (!read_u32(f, &tr->bytes) || !read_u32(f, &tr->frames))
+                    goto fail;
+                /* ADPCM reserve is the encoded slot, smaller than the saved PCM. */
+                if (tr->bytes < 4 || tr->bytes > MAX_PCM || (tr->bytes & 3) || tr->frames != tr->bytes / 4 ||
+                    (!adpcm_cue && tr->bytes > c->reserve))
+                    goto fail;
+                if (fread(tr->leaf, 1, sizeof(tr->leaf), f) != sizeof(tr->leaf))
+                    goto fail;
+                tr->leaf[LEAF_N - 1] = 0;
+                tr->pcm = (unsigned char *)malloc(tr->bytes);
+                if (!tr->pcm || fread(tr->pcm, 1, tr->bytes, f) != tr->bytes)
+                    goto fail;
+            }
         }
         c->index = pick_index(c->count);
         c->played = (uint32_t)1 << c->index;
@@ -2044,6 +2055,9 @@ static int load_pcm(int bank)
         log_msg("cue %s saved start %d of %d file %ls",
                 c->name, c->index + 1, c->count, c->tracks[c->index].leaf);
     }
+    if (xwb != INVALID_HANDLE_VALUE)
+        CloseHandle(xwb);
+    xwb = INVALID_HANDLE_VALUE;
     fclose(f);
     f = NULL;
     b->in_memory = 0;
@@ -2077,6 +2091,8 @@ static int load_pcm(int bank)
     log_msg("loaded %u cue(s) from %ls", n, path);
     return 1;
 fail:
+    if (xwb != INVALID_HANDLE_VALUE)
+        CloseHandle(xwb);
     if (f)
         fclose(f);
     release_cues_from(base);
@@ -2270,8 +2286,13 @@ static int decide_bank(int bank, const wchar_t *opened, int *serve_arc)
         b->decided = 1;
     }
     use = b->use_cache;
-    if (use && arc && !wrap_arc(opened, bank))
-        use = 0;
+    /* A later open must reuse the cache arc. Rebuilding it deletes the file the game is reading. */
+    if (use && arc && !b->arc_ready) {
+        if (!wrap_arc(opened, bank))
+            use = 0;
+        else
+            b->arc_ready = 1;
+    }
     if (first)
         log_msg("%s %ls", use ? "serving rewritten bank" : "serving stock bank", b->leaf);
     if (use && arc)
